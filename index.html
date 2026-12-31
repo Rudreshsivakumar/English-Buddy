@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1f4f46">
+<title>English Buddy</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:system-ui,sans-serif; background:#f3f5f2; color:#1c2421; height:100dvh; display:flex; flex-direction:column; }
+  header { background:#1f4f46; color:#fff; padding:12px 16px; display:flex; justify-content:space-between; align-items:center; }
+  header h1 { margin:0; font-size:19px; }
+  button, input, select { font:inherit; }
+  button { border:0; border-radius:10px; padding:10px 14px; background:#1f4f46; color:#fff; }
+  button:disabled { opacity:.5; }
+  header button { background:#ffffff22; }
+  #settings { padding:12px 16px; background:#fff; border-bottom:1px solid #d8ddd8; }
+  #settings label { display:block; margin-bottom:10px; font-size:14px; }
+  #settings input, #settings select { width:100%; padding:8px; border:1px solid #bbc4be; border-radius:8px; }
+  #chat { flex:1; overflow-y:auto; padding:14px; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:85%; padding:10px 13px; border-radius:14px; white-space:pre-wrap; line-height:1.45; }
+  .me { align-self:flex-end; background:#cfe8de; }
+  .bot { align-self:flex-start; background:#fff; }
+  .fix { align-self:flex-start; background:#fff4d6; font-size:14px; }
+  #status { text-align:center; font-size:13px; color:#5b6661; min-height:20px; padding:0 10px; }
+  footer { padding:10px; display:flex; gap:8px; background:#fff; }
+  #text { flex:1; min-width:0; padding:10px; border:1px solid #bbc4be; border-radius:10px; }
+  #mic { min-width:64px; font-size:20px; }
+  #mic.on { background:#b3372f; }
+</style>
+</head>
+<body>
+<header><h1>English Buddy</h1><button id="gear">Settings</button></header>
+
+<div id="settings" hidden>
+  <label>Gemini API key (saved only on this phone)
+    <input id="key" type="password" autocomplete="off"></label>
+  <label>Model
+    <input id="model" value="gemini-3.5-flash-lite"></label>
+  <label>Voice speed
+    <input id="rate" type="range" min="0.6" max="1.2" step="0.05" value="0.9"></label>
+  <button id="save">Save</button>
+</div>
+
+<div id="chat"></div>
+<div id="status"></div>
+<footer>
+  <button id="mic" aria-label="Speak">🎤</button>
+  <input id="text" placeholder="Or type here">
+  <button id="send">Send</button>
+</footer>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} }
+};
+const PROMPT = `You are a friendly spoken-English coach for a student in India who wants to speak better English.
+For every message from the student:
+1. "corrected": the full sentence in natural, correct English. Use an empty string if it was already correct. Ignore punctuation and capital letters, because the text often comes from speech recognition.
+2. "why": one short, simple reason for the main mistake. Empty string if there is no mistake.
+3. "reply": answer like a friend in 1 or 2 short, easy sentences, then ask one question to keep the conversation going.
+Return only JSON with the keys "corrected", "why" and "reply".`;
+
+let history = [];
+let busy = false;
+
+['key', 'model', 'rate'].forEach(id => { const v = store.get(id); if (v) $(id).value = v; });
+$('settings').hidden = !!$('key').value;
+$('gear').onclick = () => $('settings').hidden = !$('settings').hidden;
+$('save').onclick = () => {
+  ['key', 'model', 'rate'].forEach(id => store.set(id, $(id).value.trim()));
+  $('settings').hidden = true;
+  status('Saved. Tap the mic and speak.');
+};
+
+function status(t) { $('status').textContent = t; }
+function add(cls, t) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + cls;
+  d.textContent = t;
+  $('chat').appendChild(d);
+  $('chat').scrollTop = $('chat').scrollHeight;
+}
+
+function speak(t) {
+  if (!window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(t);
+  u.lang = 'en-IN';
+  const voices = speechSynthesis.getVoices();
+  const v = voices.find(x => x.lang.replace('_', '-') === 'en-IN') || voices.find(x => x.lang.startsWith('en'));
+  if (v) u.voice = v;
+  u.rate = Number($('rate').value);
+  speechSynthesis.speak(u);
+}
+
+async function send(said) {
+  said = said.trim();
+  if (!said || busy) return;
+  const key = $('key').value.trim();
+  if (!key) { $('settings').hidden = false; status('Please add your API key first.'); return; }
+  busy = true; $('send').disabled = $('mic').disabled = true;
+  add('me', said);
+  $('text').value = '';
+  status('Thinking...');
+  const turn = { role: 'user', parts: [{ text: said }] };
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent($('model').value.trim())}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: PROMPT }] },
+        contents: [...history, turn],
+        generationConfig: { responseMimeType: 'application/json' }
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error?.message || 'Request failed (' + res.status + ')');
+    const raw = data.candidates[0].content.parts.filter(p => p.text && !p.thought).map(p => p.text).join('');
+    const out = JSON.parse(raw);
+    history.push(turn, { role: 'model', parts: [{ text: raw }] });
+    history = history.slice(-20);
+    let spoken = '';
+    if (out.corrected) {
+      add('fix', '✏️ ' + out.corrected + (out.why ? '\n' + out.why : ''));
+      spoken = 'You can say: ' + out.corrected + '. ';
+    }
+    add('bot', out.reply);
+    speak(spoken + out.reply);
+    status('');
+  } catch (e) {
+    status('Error: ' + e.message);
+    $('text').value = said;
+  }
+  busy = false; $('send').disabled = $('mic').disabled = false;
+}
+
+$('send').onclick = () => send($('text').value);
+$('text').onkeydown = e => { if (e.key === 'Enter') send($('text').value); };
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (SR) {
+  const rec = new SR();
+  rec.lang = 'en-IN';
+  rec.interimResults = true;
+  let listening = false, heard = '';
+  rec.onstart = () => { listening = true; heard = ''; $('mic').classList.add('on'); status('Listening...'); };
+  rec.onresult = e => { heard = [...e.results].map(r => r[0].transcript).join(''); $('text').value = heard; };
+  rec.onerror = e => status('Mic error: ' + e.error);
+  rec.onend = () => {
+    listening = false; $('mic').classList.remove('on');
+    if (heard) send(heard);
+  };
+  $('mic').onclick = () => {
+    if (listening) return rec.stop();
+    window.speechSynthesis?.cancel();
+    rec.start();
+  };
+} else {
+  $('mic').onclick = () => status('Voice input is not supported here. Open this page in Chrome.');
+}
+
+add('bot', 'Hi! I am your English buddy. Tap the mic and tell me about your day.');
+</script>
+</body>
+</html>
